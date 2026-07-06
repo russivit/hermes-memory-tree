@@ -1,0 +1,9 @@
+[project]
+name = "memory-tree"
+version = "0.1.0"
+description = "Hierarchical long-term memory for Hermes Agent"
+requires-python = ">=3.10"
+dependencies = []
+[project.optional-dependencies]
+tiktoken = ["tiktoken"]
+test = ["pytest"]
