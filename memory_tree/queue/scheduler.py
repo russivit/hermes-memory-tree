@@ -154,6 +154,30 @@ class Scheduler:
 
         self._running = False
 
+        # Optional: register curator periodic task if connection is available
+        if conn is not None:
+            try:
+                from memory_tree.curator.curator_job import handle_curator_job
+                from memory_tree.config import CURATOR_INTERVAL_HOURS
+
+                self.add_job(
+                    lambda: handle_curator_job({"db_path": None}),
+                    "interval",
+                    hours=CURATOR_INTERVAL_HOURS,
+                )
+                logger.info(
+                    "Curator task registered (every %d hours)",
+                    CURATOR_INTERVAL_HOURS,
+                )
+            except ImportError:
+                logger.info(
+                    "Curator module not available — skipping curator task"
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to register curator task (non-fatal)"
+                )
+
     def start(self) -> None:
         """Start the scheduler."""
         self._running = True

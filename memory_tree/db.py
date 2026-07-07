@@ -128,6 +128,14 @@ def init_db(conn: sqlite3.Connection) -> None:
         created_at    TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
+    -- Phase 7: Content-hash deduplication at ingestion level
+    CREATE TABLE IF NOT EXISTS content_hashes (
+        sha256_hash   TEXT PRIMARY KEY,
+        chunk_id      TEXT NOT NULL REFERENCES chunks(chunk_id),
+        source_id     TEXT NOT NULL,
+        created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
     -- Phase 3: Entity Extraction + Topic Trees
     CREATE TABLE IF NOT EXISTS entities (
         entity_id       INTEGER PRIMARY KEY AUTOINCREMENT,

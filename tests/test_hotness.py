@@ -1,6 +1,8 @@
 """Tests for memory_tree.trees.hotness — HotnessTracker."""
 
+import math
 import sqlite3
+from unittest.mock import patch
 
 import pytest
 
@@ -9,6 +11,7 @@ from memory_tree.config import (
     HOTNESS_THRESHOLD,
     HOTNESS_PRUNE_THRESHOLD,
     HOTNESS_MAX_ENTITIES,
+    HOTNESS_AGING_MONTH_FACTOR,
 )
 from memory_tree.trees.hotness import HotnessTracker
 
@@ -255,3 +258,164 @@ class TestHotnessTracker:
         assert all_entities[0].entity_name == "AHigh"
         assert all_entities[1].entity_name == "MMid"
         assert all_entities[2].entity_name == "ZLow"
+
+    # ── New tests: Fibonacci decay ──────────────────────────────────────────────
+
+    def test_fibonacci_decay_same_session(self, db_conn):
+        """Same entity mentioned 5 times gets decreasing hotness increments.
+
+        Fibonacci sequence [1, 1, 2, 3, 5, 8, …] as decay denominators:
+          count=0 (1st): 1/1 = 1.0
+          count=1 (2nd): 1/1 = 1.0
+          count=2 (3rd): 1/2 = 0.5
+          count=3 (4th): 1/3 ≈ 0.333
+          count=4 (5th): 1/5 = 0.2
+        """
+        for i in range(5):
+            _insert_chunk(db_conn, f"chunk::fib_{i}")
+        tracker = HotnessTracker(db_conn)
+
+        # Record entity (topic, confidence=1.0 → weight=1.0 per mention)
+        hotnesses = []
+        for i in range(5):
+            result = tracker.record_mention(
+                "FibonacciEntity", "topic", 1.0, f"chunk::fib_{i}"
+            )
+            hotnesses.append(result.hotness)
+
+        # Expected cumulative hotness after each mention:
+        # 1st: 1.0
+        # 2nd: 1.0 + 1.0 = 2.0
+        # 3rd: 2.0 + 0.5 = 2.5
+        # 4th: 2.5 + 0.333 = 2.833
+        # 5th: 2.833 + 0.2 = 3.033
+        expected = [1.0, 2.0, 2.5, 2.833333333333333, 3.033333333333333]
+        for actual, exp in zip(hotnesses, expected):
+            assert actual == pytest.approx(exp, rel=1e-5)
+
+        # Verify diminishing increments
+        increments = [
+            hotnesses[0],
+            hotnesses[1] - hotnesses[0],
+            hotnesses[2] - hotnesses[1],
+            hotnesses[3] - hotnesses[2],
+            hotnesses[4] - hotnesses[3],
+        ]
+        assert increments[0] == pytest.approx(1.0)
+        assert increments[1] == pytest.approx(1.0)
+        assert increments[2] == pytest.approx(0.5)
+        assert increments[3] == pytest.approx(1.0 / 3.0)
+        assert increments[4] == pytest.approx(0.2)
+
+    def test_session_reset_next_day(self, db_conn):
+        """Session counter resets next day — first mention of new day gets full weight."""
+        for i in range(5):
+            _insert_chunk(db_conn, f"chunk::sr_{i}")
+        tracker = HotnessTracker(db_conn)
+
+        # Day 1: record 3 mentions → Fibonacci decay for 3rd mention
+        with patch(
+            "memory_tree.trees.hotness.now_utc",
+            return_value="2026-01-15 10:00:00",
+        ):
+            r1 = tracker.record_mention("SessionReset", "topic", 1.0, "chunk::sr_0")
+            r2 = tracker.record_mention("SessionReset", "topic", 1.0, "chunk::sr_1")
+            r3 = tracker.record_mention("SessionReset", "topic", 1.0, "chunk::sr_2")
+
+        # Day 1: 3rd mention gets 0.5 multiplier
+        inc3 = r3.hotness - r2.hotness
+        assert inc3 == pytest.approx(0.5)
+
+        # Day 2: first mention should get full weight (1.0)
+        with patch(
+            "memory_tree.trees.hotness.now_utc",
+            return_value="2026-01-16 10:00:00",
+        ):
+            r4 = tracker.record_mention(
+                "SessionReset", "topic", 1.0, "chunk::sr_3"
+            )
+
+        inc4 = r4.hotness - r3.hotness
+        assert inc4 == pytest.approx(1.0)  # Full weight — new session
+
+        # Day 2: second mention also gets full weight (still within session)
+        with patch(
+            "memory_tree.trees.hotness.now_utc",
+            return_value="2026-01-16 10:00:00",
+        ):
+            r5 = tracker.record_mention(
+                "SessionReset", "topic", 1.0, "chunk::sr_4"
+            )
+
+        inc5 = r5.hotness - r4.hotness
+        # Day 2, 2nd mention → FIB[1]=1 → 1/1 = 1.0
+        assert inc5 == pytest.approx(1.0)
+
+    # ── New tests: logarithmic aging ────────────────────────────────────────────
+
+    def test_logarithmic_aging(self, db_conn):
+        """Entity mentioned 10 days ago gets lower aging factor."""
+        _insert_chunk(db_conn, "chunk::aging_1")
+        tracker = HotnessTracker(db_conn)
+        tracker.record_mention("OldEntity", "topic", 1.0, "chunk::aging_1")
+
+        # Manually set last_mentioned to 10 days ago
+        db_conn.execute(
+            """UPDATE entities SET last_mentioned =
+               datetime('now', '-10 days') WHERE entity_name = 'OldEntity'"""
+        )
+        db_conn.commit()
+
+        # Compute expected aging factor for ~10 days
+        # 7d+ branch: factor = 1.0 / (1.0 + 0.5 * log(1 + days))
+        days = 10.0
+        expected_factor = 1.0 / (1.0 + HOTNESS_AGING_MONTH_FACTOR * math.log(1.0 + days))
+
+        factor = tracker._get_aging_factor("OldEntity")
+        assert factor == pytest.approx(expected_factor, rel=1e-5)
+        assert factor < 1.0
+
+    def test_combined_fibonacci_and_aging(self, db_conn):
+        """Both Fibonacci decay AND logarithmic aging applied to record_mention."""
+        _insert_chunk(db_conn, "chunk::comb_0")
+        _insert_chunk(db_conn, "chunk::comb_1")
+        _insert_chunk(db_conn, "chunk::comb_2")
+        _insert_chunk(db_conn, "chunk::comb_3")
+        tracker = HotnessTracker(db_conn)
+
+        # Record 3 mentions in one session (day 1)
+        with patch(
+            "memory_tree.trees.hotness.now_utc",
+            return_value="2026-01-15 10:00:00",
+        ):
+            r1 = tracker.record_mention("Combined", "topic", 1.0, "chunk::comb_0")
+            r2 = tracker.record_mention("Combined", "topic", 1.0, "chunk::comb_1")
+            r3 = tracker.record_mention("Combined", "topic", 1.0, "chunk::comb_2")
+
+        # Hotness after day 1: 1.0 + 1.0 + 0.5 = 2.5
+        assert r3.hotness == pytest.approx(2.5)
+
+        # Manually set last_mentioned to 10 days ago (simulating a gap)
+        db_conn.execute(
+            """UPDATE entities SET last_mentioned =
+               '2026-01-05 10:00:00' WHERE entity_name = 'Combined'"""
+        )
+        db_conn.commit()
+
+        # Record 4th mention on day 2 — both Fibonacci AND aging apply
+        with patch(
+            "memory_tree.trees.hotness.now_utc",
+            return_value="2026-01-16 10:00:00",
+        ):
+            r4 = tracker.record_mention("Combined", "topic", 1.0, "chunk::comb_3")
+
+        # After 3 mentions on day 1, chunk_entities has 3 entries for 2026-01-15
+        # Day 2 is a new session → 0 mentions today → multiplier = 1/FIB[0] = 1.0
+        # Aging factor for ~11 days since 2026-01-05: 1/(1 + 0.5*log(12))
+        days = 11.0
+        expected_aging = 1.0 / (1.0 + HOTNESS_AGING_MONTH_FACTOR * math.log(1.0 + days))
+
+        inc4 = r4.hotness - r3.hotness
+        # Session multiplier = 1.0 (new day, first mention)
+        # Increment = 1.0 * 1.0 * expected_aging
+        assert inc4 == pytest.approx(1.0 * 1.0 * expected_aging, rel=1e-5)

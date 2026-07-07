@@ -46,6 +46,9 @@ HOTNESS_THRESHOLD = 2.0
 HOTNESS_WARM_THRESHOLD = 0.5
 HOTNESS_MAX_ENTITIES = 20
 HOTNESS_PRUNE_THRESHOLD = 0.01
+HOTNESS_RECENCY_HOURS = 48
+HOTNESS_AGING_WEEK_FACTOR = 0.3
+HOTNESS_AGING_MONTH_FACTOR = 0.5
 
 # --- Global / Digest (Phase 4) ---
 GLOBAL_SEAL_HOUR = 0             # midnight UTC
@@ -66,3 +69,6 @@ OBSIDIAN_VAULT_PATH = os.path.join(
     os.path.expanduser("~"),
     "Documents", "Obsidian Vault", "Projects", "Hermes Agent", "memory-tree"
 )
+
+# --- Curator (Phase 7) ---
+CURATOR_INTERVAL_HOURS = 24

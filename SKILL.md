@@ -1,7 +1,7 @@
 ---
 name: memory-tree
 description: Memory Tree — hierarchical long-term memory for Hermes (inspired by OpenHuman) with semantic search
-version: 0.5.0
+version: 0.6.0
 category: research
 author: Hermes Agent
 created_by: agent
@@ -18,6 +18,10 @@ triggers:
   - "поиск"
   - "что там про"
   - "найди"
+  - "MemoryProvider"
+  - "plugin"
+  - "provider"
+  - "memory tree integration"
 ---
 
 # Memory Tree Skill
@@ -49,16 +53,18 @@ They process `mem_tree_jobs`: seal_l0, seal_l1, append_buffer, extract_chunk.
 Bucket seal cascade (L0→L1→L2 summarization) happens automatically.
 Daemon threads — no manual lifecycle management needed.
 
-## Pipeline (original FTS5 — still works as fallback)
+## Pipeline
 
 ```
-source -> canonicalize -> chunk -> score -> persist -> enqueue
+source -> canonicalize -> chunk -> score -> persist -> enqueue -> dedup -> privacy filter
 
 ingest(source_id, source_type, content, metadata)
     → canonicalize (normalize text, fix line endings, UTF-8)
     → chunk (deterministic ≤3k tokens)
     → score (fast heuristics without LLM)
     → persist to SQLite (sources, chunks, leaves)
+    → dedup (SHA-256 content-hash, skip exact duplicates)
+    → privacy filter (redact API keys, emails, phones, JWT, IPs)
     → enqueue jobs (mem_tree_jobs)
     → SourceTree.add_chunk(chunk_id)
         → Leaf state machine (pending_extraction→admitted→buffering→sealed)
@@ -71,7 +77,12 @@ ingest(source_id, source_type, content, metadata)
         → Digester (daily & weekly digest generation, tone detection)
         → Flush Stale (seal old buckets, prune old chunks & cold entities)
         → Scheduler (cron-driven periodic tasks)
+        → Curator Agent (periodic dedup consolidation, stale cleanup)
 ```
+
+## SQLite Tables (new)
+
+- `content_hashes` — SHA-256 content dedup tracking (sha256_hash, chunk_id, source_id)
 
 ## SQLite Tables
 
@@ -140,30 +151,13 @@ HERMES_HOME=~/.hermes/profiles/orchestrator python scripts/bootstrap.py
 HERMES_HOME=~/.hermes/profiles/orchestrator python scripts/run_scheduler.py
 ```
 
-### Test File Inventory (16 files, 254 tests)
+### Test File Inventory (16 files, 254 tests — Phase 1-4 originals)
 
-| Phase | File | Tests | Module(s) Tested |
-|-------|------|-------|------------------|
-| 1 | `test_canonicalize.py` | 6 | pipeline/canonicalize |
-| 1 | `test_chunk.py` | 3 | pipeline/chunk |
-| 1 | `test_scorer.py` | 7 | pipeline/scorer |
-| 1 | `test_ingest.py` | 5 | pipeline/ingest |
-| 2 | `test_leaf.py` | 14 | lifecycle/leaf |
-| 2 | `test_buffer.py` | 8 | lifecycle/buffer |
-| 2 | `test_bucket.py` | 6 | lifecycle/bucket |
-| 2 | `test_sealer.py` | 7 | lifecycle/sealer |
-| 2 | `test_source_tree.py` | 10 | trees/source |
-| 2 | `test_worker_pool.py` | 7 | queue/worker_pool |
-| 2 | `test_llm.py` | 6 | utils/llm |
-| 3 | `test_topic.py` | 10 | trees/topic |
-| 3 | `test_hotness.py` | 12 | trees/hotness |
-| 3 | `test_topic_route.py` | 10 | queue/topic_route |
-| 3 | `test_extract_chunk.py` | 9 | queue/extract_chunk |
-| 4 | `test_global_tree.py` | 21 | trees/global_tree |
-| 4 | `test_digester.py` | 27 | pipeline/digester |
-| 4 | `test_digest_daily.py` | 12 | queue/digest_daily |
-| 4 | `test_flush_stale.py` | 27 | queue/flush_stale |
-| 4 | `test_scheduler.py` | 38 | queue/scheduler |
+Phase 5-6 test inventory is listed under the respective phase sections below.
+
+**Total: 399 tests pass (3 skipped)** across 34 test files (+7 new, +4 modified).
+
+Known pitfalls for the original 16 files:
 
 ### Test Conventions
 
@@ -329,95 +323,237 @@ Migration from `porter` happens automatically in `init_db()`.
 - **Rebuild required after INSERT:** `INSERT OR IGNORE INTO chunks` doesn't trigger FTS content-sync. Always run `conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')")` after batch insert. The `ingest()` function does this automatically.
 - **Query sanitization:** Special characters (`.` `"` `'` `(` `)`) cause FTS5 syntax errors. Sanitize: `re.sub(r'[^\w\s-]', ' ', query)`. The `MemorySearch.search()` method does this automatically.
 
-## Phase 6: Semantic Search (replaces FTS5 as primary)
+## Phase 6: Intelligence Upgrades — Hybrid Search, Privacy, Curator, Decay, Dedup, Skill Evolver
 
 ### Architecture
 
 ```
-Ingest: chunk content → text-embedding-3-small (routerai.ru) → 1536-dim vector → SQLite BLOB
-Search: user query → same embedding model → cosine similarity over ALL vectors → top-N hits
-Fallback: if no embeddings exist (fresh DB, API unavailable) → keyword LIKE search
+Query → BM25 (FTS5) + Vector (cosine sim) → RRF fusion → sorted hits
+Ingest: content → SHA-256 dedup → privacy filter → chunk → embed → persist
+Hotness: type-weighted + Fibonacci session decay + logarithmic aging
+Curation: SHA-256 exact + Jaccard near-dup → consolidate → stale prune
+Skills: trace chunk analysis → pattern extraction → SKILL.md generation
 ```
 
-### New Table
+### New & Upgraded Modules
 
-- `chunk_embeddings` — `chunk_id TEXT PK REFERENCES chunks`, `embedding BLOB`, `model TEXT`, `dimensions INT`, `created_at TEXT`
+#### Hybrid Search (retrieval/search.py)
+- **RRF fusion**: `rrf_merge(bm25_results, vector_results, k=60)` — Reciprocal Rank Fusion
+- **_search_hybrid()**: Runs both BM25 (FTS5 bm25 ranking) and vector cosine similarity, RRF-fuses
+- **_run_bm25_search()**: FTS5 bm25() ranking for ASCII queries
+- **method field**: 'hybrid', 'semantic', or 'keyword'
 
-### Embedding API
+#### Local Embeddings (utils/embeddings.py)
+- **LocalEmbedder class**: Offline embedding via `llama-embedding` CLI + GGUF model
+- **get_embedder() factory**: LocalEmbedder → APIEmbedder → None (graceful degradation)
+- **768/1536 dim support**: nomic-embed-text-v1.5 (768) + text-embedding-3-small (1536)
 
-Uses `routerai.ru/api/v1/embeddings` with `openai/text-embedding-3-small` (1536 dims).
-Uses the same API key from `config.yaml` (`model.api_key`). No additional setup needed.
+#### Privacy Filter (pipeline/privacy.py)
+- 6 redaction types: API keys, emails, phones, JWT, credential URLs, private IPs
+- Per-filter toggles via `privacy_filter_config` dict
+- Position tracking with offset-corrected replacements
 
-Key functions in `memory_tree/utils/embeddings.py`:
-- `is_available()` — checks if API key is configured
-- `embed_text(text)` → list[float] or None
-- `embed_batch(texts)` → list[list[float]] or None (batch up to 100)
-- `cosine_similarity(a, b)` → float
-- `serialize_embedding(vec)` → bytes (for SQLite BLOB)
-- `deserialize_embedding(blob)` → list[float]
+#### Curator Agent (curator/)
+- **CuratorAgent**: `find_duplicate_chunks()` (SHA-256 + Jaccard), `consolidate_duplicates()`, `find_stale_entities()`, `consolidate_stale_entities()`
+- **run_curation_cycle()**: Full cycle returning stats `{duplicates_found, consolidated, stale_found, pruned, duration_ms}`
+- **Scheduled via** `Scheduler.register_curator()` every `CURATOR_INTERVAL_HOURS` (24h)
 
-### Search Behaviour
+#### Ebbinghaus Decay (trees/hotness.py)
+- **Fibonacci session decay**: 1st=1/1, 2nd=1/1, 3rd=1/2, 4th=1/3, 5th=1/5... diminishing hotness per same-day mention
+- **Logarithmic aging**: ≤48h → 1.0, 48h-7d → 1/(1+0.3*ln(1+days)), 7d+ → 1/(1+0.5*ln(1+days))
+- **EntityWithDecayInfo**: New NamedTuple with `session_multiplier`, `aging_factor`, `effective_hotness`
 
-`MemorySearch.search()` now auto-detects query language and routes:
-- **Always tries semantic first** — embeds query, cos-sim against all chunks, returns top-N
-- **Falls back to keyword** — if no embeddings exist in DB (fresh bootstrap, no chunks ingested yet)
+#### Self-Evolving Skills (skill_evolver/)
+- **PatternExtractor**: Detects repeated tool calls, shell commands, error handling from agent trace chunks
+- **SkillCompiler**: Generates SKILL.md with YAML frontmatter, workflow steps, pitfalls, examples
+- **PatternStore**: In-memory pattern storage with frequency-based ranking
 
-The `SearchResult` NamedTuple includes a `method` field: `'semantic'` or `'keyword'`.
+#### Content-Hash Dedup (utils/hash.py + pipeline/ingest.py)
+- **SHA-256 content hashing**: `content_hash(content)` → 64-char hex digest
+- **Dedup at ingestion**: `ingest(..., skip_dedup=False)` — skips chunks with existing content hash
+- **IngestResult.dedup_count**: Tracks skipped duplicates
+
+### New SQLite Tables
+
+- `content_hashes` — `sha256_hash TEXT PK`, `chunk_id TEXT`, `source_id TEXT`, `created_at TEXT`
 
 ### Dependencies
 
-- **Zero new pip packages** — uses existing routerai.ru API key from config.yaml
-- `text-embedding-3-small` costs ~$0.02/1M tokens through routerai
-- No numpy needed at inference time (pure Python dot product)
+- **Zero new pip packages** — all features use stdlib (re, hashlib, math, collections)
+- `llama-embedding` binary optional — system works without it via API fallback
 
-## Integration with Hermes (SOUL.md pattern)
+### Test Coverage
 
-### ⚠ GOLDEN RULE: NEVER replace SOUL.md entirely — always read existing content, then append
-User correction: "а зачем ты основые инструкции удалил свои всесто того чтоб просто дополнить?"
-Always preserve the original personality text. Append Memory Tree sections after it.
+**399 tests, 3 skipped** across 34 test files (+7 new files, +4 modified).
 
-### CRITICAL: Auto-context enrichment on every response
+| File | Tests | Feature |
+|------|-------|---------|
+| `test_embeddings.py` | 12 | LocalEmbedder, serde |
+| `test_privacy.py` | 16 | PrivacyFilter |
+| `test_curator.py` | 29 | CuratorAgent |
+| `test_skill_evolver.py` | 16 | Skill Evolver |
+| `test_search.py` (+12) | 19 | RRF, Hybrid search |
+| `test_hotness.py` (+4) | 16 | Fibonacci, aging |
+| `test_ingest.py` (+4) | 9 | Content-hash dedup |
 
-The SOUL.md file (`~/AppData/Local/hermes/profiles/default/SOUL.md`) contains instructions
-to call `enrich_context()` before EVERY response and `save_message_pair()` after EVERY response.
+## Hermes MemoryProvider Integration (PREFERRED)
 
-**NEVER replace the entire SOUL.md file — always append to original content.**
-The original SOUL.md contains personality instructions. Replacing the entire file
-removes the agent's core behavior definitions.
+Memory Tree integrates with Hermes as a **MemoryProvider plugin** — the framework-level extension point for persistent memory. This is the **only** reliable integration method because the provider is called by the Hermes runtime on every turn, not by LLM instructions the agent might forget.
 
-Enrich function (`scripts/hermes_integration.enrich_context`):
-```python
-from scripts.hermes_integration import enrich_context
-ctx = enrich_context(query, max_tokens=2000)
-# ctx is a formatted string or None
-# Includes: semantic search → cosine similarity → RAG assembly → token budgeting
+### Architecture
+
+```
+Hermes Agent loop (run_conversation)
+  │
+  ├─ MemoryManager initialize_all()
+  │   └─ MemoryTreeProvider.initialize()
+  │       ├─ connect to Memory Tree DB
+  │       ├─ start worker pool (bucket seal)
+  │       └─ start scheduler (cron tasks)
+  │
+  ├─ [BEFORE LLM CALL] MemoryManager.prefetch_all(query)
+  │   └─ MemoryTreeProvider.prefetch(query)
+  │       └─ enrich_context(query) → formatted RAG context → system prompt
+  │
+  ├─ [AFTER LLM CALL] MemoryManager.sync_all(user_msg, response)
+  │   └─ MemoryTreeProvider.sync_turn(user_content, assistant_content, ...)
+  │       └─ save_message_pair(user_msg, response) → buffer → bulk flush
+  │
+  ├─ [ON SESSION END] MemoryManager.on_session_end(messages)
+  │   └─ MemoryTreeProvider.on_session_end(messages)
+  │       └─ batch entity extraction from session transcript
+  │
+  └─ [ON SHUTDOWN] MemoryManager.shutdown_all()
+      └─ MemoryTreeProvider.shutdown()
+          ├─ flush pending messages
+          ├─ close DB connections
+          └─ stop scheduler
 ```
 
-Save function (`scripts/hermes_integration.save_message_pair`):
-```python
-from scripts.hermes_integration import save_message_pair
-save_message_pair(user_msg, assistant_msg, source_id="session::auto::<id>")
-# Appends to ~/.hermes/memory_tree/pending_msgs.json
-# Flushes to Memory Tree every 10 pairs
-# Data survives terminal closes and connection drops
+### Plugin Structure
+
+MemoryTreeProvider lives as a user-installed Hermes plugin:
+
+```
+$HERMES_HOME/plugins/memory-tree/
+├── plugin.yaml          # name, version, description, hooks
+└── __init__.py          # MemoryTreeProvider(MemoryProvider)
 ```
 
-### Full integration snippet for SOUL.md
+**plugin.yaml:**
+```yaml
+name: memory-tree
+version: 1.0.0
+description: "Memory Tree — hierarchical semantic long-term memory with hybrid search, entity tracking, and Obsidian export."
+hooks:
+  - on_session_end
+```
+
+### MemoryProvider Interface
+
+The abstract base class is at `agent/memory_provider.py` in the Hermes codebase. Key methods:
+
+| Method | Called | Contract |
+|--------|--------|----------|
+| `name` (property) | Once | Return `"memory-tree"` |
+| `is_available()` | Agent init | Check if Memory Tree can be loaded. No network calls. |
+| `initialize(session_id, **kwargs)` | Agent startup | Connect to DB, start worker pool. Must not block. |
+| `prefetch(query, *, session_id="") -> str` | **Before every LLM call** | Return relevant context from Memory Tree, or empty string. |
+| `queue_prefetch(query, *, session_id="")` | **After every turn** | Kick off background prefetch for next turn. |
+| `sync_turn(user_content, assistant_content, **kwargs)` | **After every turn** | Save the message pair. Runs in background executor. |
+| `system_prompt_block() -> str` | System prompt assembly | Return static info about Memory Tree, or empty string. |
+| `get_tool_schemas() -> list` | Tool registration | Return tool schemas (search, stats). |
+| `handle_tool_call(tool_name, args) -> str` | Tool dispatch | Handle explicit memory tool calls. |
+| `on_session_end(messages)` | Session boundary | Batch entity extraction from completed session. |
+| `on_pre_compress(messages) -> str` | Before context compression | Extract insights from messages about to be discarded. |
+| `on_delegation(task, result, **kwargs)` | Subagent completion | Observe delegated work for memory. |
+| `shutdown()` | Agent shutdown | Close connections, stop workers. |
+
+### Activation
+
+```bash
+# Set in config.yaml
+hermes config set memory.provider memory-tree
+
+# Verify
+python -c "from plugins.memory import discover_memory_providers; print(discover_memory_providers())"
+```
+
+After activation, Memory Tree is automatically:
+- **Searched** before every response (hybrid BM25 + vector search → RAG assembly)
+- **Written to** after every response (buffer → batch flush every 10 pairs)
+
+No SOUL.md instructions needed.
+
+### Existing Integration Layer
+
+The `scripts/hermes_integration.py` module provides the building blocks the MemoryProvider calls:
 
 ```python
-import sys, os
-from pathlib import Path
-mt = os.path.expanduser('~/AppData/Local/hermes/skills/research/memory-tree')
-sys.path.insert(0, mt)
-sys.path.insert(0, os.path.join(mt, 'scripts'))
-from scripts.hermes_integration import save_message_pair, enrich_context
+from scripts.hermes_integration import (
+    enrich_context,    # semantic search + RAG assembly with caching
+    save_message_pair, # crash-safe buffering with auto-flush
+    status,            # DB statistics
+    search,            # explicit search
+)
 
-# BEFORE RESPONSE: search for relevant past context
-ctx = enrich_context("<current_user_query>")
-
-# AFTER RESPONSE: save the conversation pair
-save_message_pair("<user_msg>", "<assistant_msg>")
+ctx = enrich_context(query)          # returns str | None
+stats = save_message_pair(user, asst)  # returns dict with buffered/flushed counts
 ```
+
+### Verification
+
+Check that the provider is loaded and active:
+
+```bash
+# List all discovered providers (name, description, available)
+python -c "from plugins.memory import discover_memory_providers; print(discover_memory_providers())"
+
+# Load the provider explicitly
+python -c "from plugins.memory import load_memory_provider; p = load_memory_provider('memory-tree'); print(f'name={p.name}, available={p.is_available()}')"
+```
+
+After activation in config.yaml, Hermes shows Memory Tree context in the system
+prompt and logs ``Memory Tree provider initialized`` on startup.
+
+### Disabling
+
+To disable Memory Tree and fall back to the built-in memory provider:
+
+```bash
+hermes config set memory.provider builtin
+# Or manually edit config.yaml: set ``memory.provider: builtin``
+```
+
+To switch to another plugin provider (e.g. Honcho):
+
+```bash
+hermes config set memory.provider honcho
+```
+
+### SOUL.md Cleanup
+
+After activating the MemoryProvider plugin, the old SOUL.md instructions
+(``## Memory Tree — Automatic Long-Term Memory (CRITICAL)``) MUST be removed.
+They are no longer needed — the MemoryProvider framework handles everything
+automatically. Keeping them causes duplicate work and conflicting prompts.
+
+Current status: **DONE** — default profile SOUL.md has been cleaned.
+
+### ⚠ Pitfalls
+
+1. **Only one external provider.** Hermes allows exactly ONE non-builtin memory provider. If another provider (Honcho, Mem0, Hindsight) is active, Memory Tree is silently skipped. Set `memory.provider: memory-tree` explicitly in config.yaml.
+2. **Cron sessions skip providers.** MemoryProvider receives `agent_context="cron"` in initialize kwargs — MemoryTreeProvider must detect this and skip writes (cron system prompts would pollute user representations).
+3. **Background executor.** `sync_turn` runs in a background thread pool (single worker). The provider must not depend on thread-local state that goes out of scope.
+4. **Don't block prefetch.** `prefetch()` is called synchronously before the LLM call. Keep it fast — cache results, use keyword pre-filter for short queries, defer embedding API calls if possible.
+
+---
+
+## Integration with Hermes (SOUL.md pattern) — DEPRECATED
+
+> **⚠️ DEPRECATED:** This approach (instructing the LLM via SOUL.md to call enrich_context/save_message_pair) is unreliable — the LLM can skip or forget steps. Use the **MemoryProvider plugin** (above) instead, which runs at the framework level and requires zero LLM cooperation.
+> 
+> This section is kept for reference while migrating existing setups. Delete SOUL.md blocks after the MemoryProvider plugin is active, not before.
 
 ## scripts/ import path
 

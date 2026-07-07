@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any, NamedTuple, Optional
 
 from memory_tree.config import CHUNK_MAX_TOKENS, MEMORY_TREE_DB
@@ -10,9 +11,12 @@ from memory_tree.db import get_connection, init_db, get_or_create_source
 from memory_tree.pipeline.canonicalize import canonicalize
 from memory_tree.pipeline.chunk import chunk_text
 from memory_tree.pipeline.scorer import fast_score
+from memory_tree.utils.hash import content_hash
 from memory_tree.utils.id_gen import generate_chunk_id
 from memory_tree.utils.token_counter import count_tokens
 from memory_tree.utils.time_utils import now_utc
+
+logger = logging.getLogger(__name__)
 
 
 class IngestResult(NamedTuple):
@@ -22,6 +26,7 @@ class IngestResult(NamedTuple):
     chunk_count: int
     job_count: int
     byte_size: int
+    dedup_count: int = 0
 
 
 def ingest(
@@ -30,6 +35,7 @@ def ingest(
     content: str,
     metadata: Optional[dict[str, Any]] = None,
     db_path: Optional[str] = None,
+    skip_dedup: bool = False,
 ) -> IngestResult:
     """Full ingest pipeline: canonicalize -> chunk -> score -> persist -> enqueue.
 
@@ -39,9 +45,10 @@ def ingest(
         content: Raw text content to ingest.
         metadata: Optional metadata dict (title, uri, etc.).
         db_path: Override path to the SQLite database (default: MEMORY_TREE_DB from config).
+        skip_dedup: If True, skip content-hash deduplication (default: False).
 
     Returns:
-        IngestResult with source_id, chunk_count, job_count, byte_size.
+        IngestResult with source_id, chunk_count, job_count, byte_size, dedup_count.
     """
     if metadata is None:
         metadata = {}
@@ -81,12 +88,28 @@ def ingest(
     # Batch write chunks (batch size 100)
     BATCH_SIZE = 100
     chunk_ids: list[str] = []
+    dedup_count: int = 0
     now = now_utc()
 
     for i in range(0, len(scored_chunks), BATCH_SIZE):
         batch = scored_chunks[i : i + BATCH_SIZE]
         for chunk, score in batch:
             chunk_id = generate_chunk_id(chunk.content)
+
+            # Content-hash dedup check
+            if not skip_dedup:
+                h = content_hash(chunk.content)
+                existing = conn.execute(
+                    "SELECT 1 FROM content_hashes WHERE sha256_hash = ?", (h,)
+                ).fetchone()
+                if existing:
+                    dedup_count += 1
+                    logger.debug(
+                        "Skipping duplicate chunk %s (hash: %s...)",
+                        chunk_id, h[:16],
+                    )
+                    continue
+
             chunk_ids.append(chunk_id)
             conn.execute(
                 """INSERT OR IGNORE INTO chunks
@@ -105,6 +128,14 @@ def ingest(
                     now,
                 ),
             )
+
+            # Record content hash for dedup tracking
+            if not skip_dedup:
+                conn.execute(
+                    "INSERT OR IGNORE INTO content_hashes (sha256_hash, chunk_id, source_id) VALUES (?, ?, ?)",
+                    (h, chunk_id, source_id),
+                )
+
         conn.commit()
 
     # Rebuild FTS5 index to ensure content-sync (INSERT OR IGNORE can skip FTS triggers)
@@ -177,4 +208,5 @@ def ingest(
         chunk_count=len(chunks),
         job_count=job_count,
         byte_size=canon.byte_size,
+        dedup_count=dedup_count,
     )

@@ -204,3 +204,186 @@ def embed_query(text: str) -> list[float] | None:
     if vec is not None:
         _query_cache[text] = vec
     return vec
+
+
+# ── Local embedder via llama.cpp (offline, optional) ────────────────────
+
+class LocalEmbedder:
+    """Embedding via local llama.cpp ``llama-embedding`` CLI.
+
+    Looks for the ``llama-embedding`` binary in common locations and
+    a ``.gguf`` embedding model file.  Gracefully degrades (returns
+    ``is_available() == False``) when either is missing.
+
+    Embedding dimension: 768 (nomic-embed-text-v1.5).
+    """
+
+    _BINARY_CANDIDATES = [
+        "llama-embedding",
+        "./llama.cpp/build/bin/llama-embedding",
+        "./llama.cpp/llama-embedding",
+        os.path.expanduser("~/llama.cpp/build/bin/llama-embedding"),
+        os.path.expanduser("~/llama.cpp/llama-embedding"),
+        "/usr/local/bin/llama-embedding",
+    ]
+
+    _MODEL_CANDIDATES = [
+        "nomic-embed-text-v1.5.f16.gguf",
+        "./nomic-embed-text-v1.5.f16.gguf",
+        "./models/nomic-embed-text-v1.5.f16.gguf",
+        os.path.expanduser("~/llama.cpp/models/nomic-embed-text-v1.5.f16.gguf"),
+        os.path.expanduser("~/llama.cpp/nomic-embed-text-v1.5.f16.gguf"),
+        "/usr/local/share/llama.cpp/models/nomic-embed-text-v1.5.f16.gguf",
+    ]
+
+    def __init__(self) -> None:
+        self._binary: str | None = None
+        self._model: str | None = None
+        self._dim = 768
+        self._cache: dict[str, list[float]] = {}
+        self._probed = False
+
+    def _probe(self) -> None:
+        """Find the llama-embedding binary and a .gguf model file."""
+        if self._probed:
+            return
+        self._probed = True
+
+        # Look for binary
+        for path in self._BINARY_CANDIDATES:
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                self._binary = path
+                break
+
+        # Look for model
+        for path in self._MODEL_CANDIDATES:
+            if os.path.isfile(path):
+                self._model = path
+                break
+
+        # Also auto-detect any .gguf in the working directory or ~/llama.cpp/models/
+        if self._model is None:
+            for base in [".", os.path.expanduser("~/llama.cpp"), "/usr/local/share/llama.cpp"]:
+                models_dir = os.path.join(base, "models")
+                if os.path.isdir(models_dir):
+                    for fname in os.listdir(models_dir):
+                        if fname.endswith(".gguf") and "embed" in fname.lower():
+                            self._model = os.path.join(models_dir, fname)
+                            break
+                if self._model is not None:
+                    break
+
+    def is_available(self) -> bool:
+        """Return True when both the binary and a model file exist."""
+        self._probe()
+        return self._binary is not None and self._model is not None
+
+    def embed_text(self, text: str) -> list[float] | None:
+        """Embed a single text via llama-embedding subprocess."""
+        if not self.is_available():
+            return None
+
+        # Truncate very long text
+        if len(text) > 12000:
+            text = text[:12000]
+
+        import subprocess as _subprocess
+        import json as _json
+
+        try:
+            proc = _subprocess.run(
+                [self._binary, "--model", self._model, "--prompt", text],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if proc.returncode != 0:
+                return None
+
+            # Parse output: usually JSON like [0.1, 0.2, ...] or {"embedding": [...]}
+            output = proc.stdout.strip()
+            if not output:
+                return None
+
+            # Try direct JSON array
+            try:
+                vec = _json.loads(output)
+                if isinstance(vec, list) and all(isinstance(v, (int, float)) for v in vec):
+                    return vec
+            except _json.JSONDecodeError:
+                pass
+
+            # Try {"embedding": [...]}
+            try:
+                obj = _json.loads(output)
+                if isinstance(obj, dict) and "embedding" in obj:
+                    return obj["embedding"]
+            except _json.JSONDecodeError:
+                pass
+
+            # Try to parse space-separated floats
+            try:
+                parts = output.replace("[", "").replace("]", "").replace(",", "").split()
+                vec = [float(p) for p in parts if p]
+                if len(vec) > 10:
+                    return vec
+            except (ValueError, TypeError):
+                pass
+
+            return None
+        except Exception:
+            return None
+
+    def embed_batch(self, texts: list[str]) -> list[list[float]] | None:
+        """Embed multiple texts locally (serial, one at a time)."""
+        if not self.is_available() or not texts:
+            return None
+        results: list[list[float]] = []
+        for t in texts:
+            vec = self.embed_text(t)
+            if vec is None:
+                return None
+            results.append(vec)
+        return results
+
+    def embed_query(self, text: str) -> list[float] | None:
+        """Get embedding for a search query (cached in memory)."""
+        if text in self._cache:
+            return self._cache[text]
+        vec = self.embed_text(text)
+        if vec is not None:
+            self._cache[text] = vec
+        return vec
+
+
+class _APIEmbedder:
+    """Thin wrapper around module-level API embedding functions."""
+
+    @staticmethod
+    def is_available() -> bool:
+        return is_available()
+
+    @staticmethod
+    def embed_text(text: str) -> list[float] | None:
+        return embed_text(text)
+
+    @staticmethod
+    def embed_batch(texts: list[str]) -> list[list[float]] | None:
+        return embed_batch(texts)
+
+    @staticmethod
+    def embed_query(text: str) -> list[float] | None:
+        return embed_query(text)
+
+
+def get_embedder():
+    """Factory: return a LocalEmbedder if available, else an API wrapper.
+
+    Returns ``None`` when neither local nor API embedding is available.
+    """
+    local = LocalEmbedder()
+    if local.is_available():
+        return local
+    if is_available():
+        return _APIEmbedder()
+    return None
